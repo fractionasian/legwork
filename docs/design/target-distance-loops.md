@@ -117,6 +117,18 @@ not settled.*
    true length is within the decision-6 window, sorted as above, and each drags like
    any other pin.
 
+8. **Each option says what it is before you pick it.** *(Peter, 2026-12-08, after
+   the app's second OzBargain post, node/987877, where Three Routes compares options
+   by distance, elevation and surface.)* The flipper line gains climb and % unpaved:
+   "5.1 km loop · ↑42 m · 30% unpaved". Today it shows length only, so "1 of 3 ›"
+   is a blind flip. Same line for out-and-backs.
+   Done when: flipping through three options shows three different lines, and the
+   climb on each matches the elevation panel for that option.
+   *Open (Claude):* PR 3 adds `ePath` and ranks out-and-backs on share of length on
+   paths. "62% on paths" would cost no new graph data and match that ranking;
+   "% unpaved" needs a surface flag per edge, and surface is often untagged. Peter
+   asked for unpaved; ask before building whether paths is good enough.
+
 **Assumed (say if wrong):**
 - Run or bike follows whatever mode is already selected, and so do scenic,
   climb-aware and traffic-light settings.
@@ -439,6 +451,23 @@ Without the extra round (first detector), 26 of 160 starts gave fewer than 3 loo
 Perth 10 km is the worst case: 5 starts give a single loop, two of them crossing.
 Phones are slower than these Mac times and have not been measured.
 
+### Option stats (decision 8, PR 4 — not built)
+
+- **Length:** unchanged, `loopUi.drawnM || c.length` in `renderLoopFlipper`.
+- **Climb:** from the pipeline once the option is drawn: the same
+  `computeAscent(…, ASCENT_DEAD_BAND)` result that fills `stat-ascent`, stored as
+  `loopUi.drawnClimbM` next to `drawnM`. Show "↑…" until the elevation fetch
+  resolves. Never show the graph's `eUp`: it is a routing weight on baked tiles
+  only, and would disagree with the elevation panel.
+- **Unpaved:** a per-edge `eSoft` `Uint8Array` alongside `eMain` and PR 3's
+  `ePath`, set in `addEdge` from `SOFT_SURFACES[props.surface]`, with the same
+  grow. The generator returns `unpavedFrac` = soft geometry length ÷ length, and a
+  `surfaceKnown` share. Show "—" when no edge on the option had a surface tag, so
+  missing data never reads as 0% unpaved. v1 tiles carry no surface at all.
+- **Tests:** `unpavedFrac` exact on a synthetic grid with known soft edges;
+  "—" when every edge is untagged; flipper climb equals `stat-ascent` after the
+  draw (verifier drive).
+
 ### Harness results
 
 `node scripts/loop-harness.mjs --tiles <dir> --set "…"`, 2026-11-18. Tiles
@@ -626,6 +655,9 @@ What would move the gate next, as listed after round 2:
 2. Chip, preset row, candidate flipper, telemetry enum. `/review-pass`, then
    `/first-users` (public app, visible change).
 3. Out-and-back generation (decision 7) on the same chip, reusing PR 1's search.
+4. Option stats on the flipper (decision 8), after PR 3 merges, since it builds on
+   `ePath` and covers out-and-backs too. Settle the paths-vs-unpaved question first.
+   `/review-pass`, then `/first-users` (visible change).
 
 *Speed pass: approved (Peter, 2026-11-18).* Built in round 3: early stop, and a
 pause after every attempt instead of a worker. Built in round 5: the shared search
