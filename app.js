@@ -2375,6 +2375,17 @@ var loopUi = {
     kept: null,         // { start, pins } after Keep, so Undo can take the loop off in one step
     applying: false,    // true while this code redraws, so updateRoute's hook ignores it
 };
+// Switched off for now (Peter, 2026-12-14). The code stays; ?loops=1 turns it on for
+// testing. While off, the chip never shows, so nothing below can start a generation,
+// and the welcome card drops its line about the chip.
+var LOOP_CHIP_ENABLED = false;
+try {
+    if (new URLSearchParams(window.location.search).get("loops") === "1") LOOP_CHIP_ENABLED = true;
+} catch (e) {}
+if (!LOOP_CHIP_ENABLED) {
+    var _welcomeLoopTip = document.getElementById("welcome-loop-tip");
+    if (_welcomeLoopTip) _welcomeLoopTip.remove();
+}
 var LOOP_FAIL_MSG = "No loop found from here — try moving the pin onto a path.";
 var loopChip = document.getElementById("loop-chip");
 var loopPresets = document.getElementById("loop-presets");
@@ -2399,6 +2410,7 @@ function loopMaxKm() {
 
 // hidden: not exactly one pin (or it failed). disabled: the pin is still snapping.
 function loopChipState() {
+    if (!LOOP_CHIP_ENABLED) return "hidden";
     if (loopUi.phase === "generating") return "busy";
     if (loopUi.phase === "choosing") return "hidden";
     var w = state.waypoints;

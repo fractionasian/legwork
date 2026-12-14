@@ -81,6 +81,10 @@ are cached. (inferred from the app and `docs/show-hn-draft.md`)
   found crosses, the best one is shown with a note and a ring at each crossing. Not
   a guarantee: the known misses are listed in target-distance-loops.md, "Main-road
   crossings". [Peter 2026-11-19]
+- **The "Loop ▸" chip is switched off** (`LOOP_CHIP_ENABLED = false` in `app.js`).
+  The code stays; `?loops=1` turns it on for testing. While off, the welcome card
+  drops its chip line. The Loop route mode on the mode button is unaffected.
+  [Peter 2026-12-14]
 
 ### Offline and caching
 
