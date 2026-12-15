@@ -122,19 +122,19 @@
                 <button id="save-route-confirm" class="save-confirm">Save</button>
             </div>
             <button id="export-btn" class="menu-item" aria-label="Export route as GPX file">Export GPX</button>
-            <div class="menu-item menu-toggle-row" id="unit-toggle">
+            <div class="menu-item menu-toggle-row" id="unit-toggle" role="button" tabindex="0" aria-label="Units: kilometres. Switch to miles">
                 <span>Units</span>
                 <span id="unit-label" class="menu-toggle-value">km</span>
             </div>
-            <div class="menu-item menu-toggle-row" id="cycling-toggle">
+            <div class="menu-item menu-toggle-row" id="cycling-toggle" role="switch" tabindex="0" aria-checked="false">
                 <span>&#128692; Cycling</span>
                 <span id="cycling-label" class="menu-toggle-value">Off</span>
             </div>
-            <div class="menu-item menu-toggle-row" id="toilets-toggle">
+            <div class="menu-item menu-toggle-row" id="toilets-toggle" role="switch" tabindex="0" aria-checked="false">
                 <span>&#128688; Toilets</span>
                 <span id="toilets-label" class="menu-toggle-value">Off</span>
             </div>
-            <div class="menu-item menu-toggle-row" id="water-toggle">
+            <div class="menu-item menu-toggle-row" id="water-toggle" role="switch" tabindex="0" aria-checked="false">
                 <span>&#128167; Drinking water</span>
                 <span id="water-label" class="menu-toggle-value">Off</span>
             </div>
@@ -153,8 +153,9 @@
             <div class="menu-divider"></div>
             <details class="menu-privacy">
                 <summary class="menu-item">What Legwork counts</summary>
-                <p>Legwork counts how often routes are built, exported, saved, shared and reversed, and how often a loop is made from one pin. For each route it notes the rough length (0–5, 5–10, 10–20 or 20+ km), the mode, run or bike, the map layer, and the city or suburb it starts in. For a loop made from one pin it notes which distance button you pressed (or "other" for a typed one, never the number) and whether a loop was found. Pins are counted in squares about 500 m wide.</p>
-                <p>It does not use an account, cookies or a device ID. Nothing it stores includes your IP address, your route's shape or an exact location. The only place detail kept from your connection is your country.</p>
+                <p>Legwork counts how often routes are built, exported, saved, shared and reversed, and how often a loop is made from one pin. When the map settles on a city it notes the city, or a square about 50 km wide if it isn't one Legwork knows. For each route it notes the rough length (0–5, 5–10, 10–20 or 20+ km), the mode, run or bike, the map layer, and the city or suburb it starts in. For a loop made from one pin it notes which distance button you pressed (or "other" for a typed one, never the number) and whether a loop was found. Pins are counted in squares about 500 m wide, with their place in the route (first pin, second and so on).</p>
+                <p>It does not use an account, cookies or a device ID. Nothing it counts includes your IP address, your route's shape or an exact location. The only place detail kept from your connection is your country.</p>
+                <p>A short link is different: it saves that route's pins on the server, with no expiry, so the link keeps working.</p>
             </details>
             <div class="menu-divider"></div>
             <div class="menu-credits">

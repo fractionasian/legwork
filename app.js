@@ -22,8 +22,10 @@ var state = {
     // repaints the hotline, and every later distance/export/midpoint read
     // needs the coords to survive that.
     closingCoords: null,
+    returnCoords: null, // bike out-and-back: the return routed on its own (null = mirror)
     routeLines: [],
     closingLine: null,
+    returnLine: null,
     mode: "loop",
     elevationChart: null,
     pathFeatures: null,
@@ -438,6 +440,13 @@ function updateActiveItem(items, idx, input) {
     }
 }
 
+// Positions sent to third-party geocoders (Photon) are rounded first. They
+// only need a rough area: a search bias, a country for km or miles, a suburb
+// to name a saved route. 1 dp is about 11 km, 2 dp about 1 km.
+function coarseCoord(x, dp) {
+    return Number(x).toFixed(dp);
+}
+
 async function fetchSuggestions(query) {
     var list = document.getElementById("autocomplete-list");
     // Cancel any in-flight suggestion request so slow responses can't overwrite fast ones.
@@ -448,7 +457,7 @@ async function fetchSuggestions(query) {
         var center = state.map ? state.map.getCenter() : { lat: -31.95, lng: 115.86 };
         var resp = await fetch(
             "https://photon.komoot.io/api/?q=" + encodeURIComponent(query) +
-            "&limit=5&lat=" + center.lat + "&lon=" + center.lng,
+            "&limit=5&lat=" + coarseCoord(center.lat, 1) + "&lon=" + coarseCoord(center.lng, 1),
             { signal: ctl.signal }
         );
         if (!resp.ok) return;
@@ -501,7 +510,7 @@ async function geocodeAddress(opts) {
         var center = state.map ? state.map.getCenter() : { lat: -31.95, lng: 115.86 };
         var resp = await fetchWithTimeout(
             "https://photon.komoot.io/api/?q=" + encodeURIComponent(q) +
-            "&limit=1&lat=" + center.lat + "&lon=" + center.lng,
+            "&limit=1&lat=" + coarseCoord(center.lat, 1) + "&lon=" + coarseCoord(center.lng, 1),
             null, 10000
         );
         if (!resp.ok) { showBanner("Address not found"); return; }
@@ -1022,6 +1031,42 @@ function pushAll(dst, src, start) {
     for (var i = start || 0; i < src.length; i++) dst.push(src[i]);
 }
 
+// The whole out-and-back as one line: the outbound, then the way home. On a
+// bike the way home is routed on its own (one-ways can send it elsewhere), so
+// use that when routeReturn found one; otherwise it is the outbound reversed.
+function withReturn(coords) {
+    if (state.mode !== "outback" || coords.length < 2) return coords;
+    var back = state.returnCoords;
+    if (back && back.length > 1) return coords.concat(back.slice(1));
+    return coords.concat(coords.slice().reverse().slice(1));
+}
+
+// Bike out-and-back: route each leg home in reverse (last pin back to the
+// first) rather than mirroring the outbound, which rode the wrong way down any
+// one-way it used and understated the distance. Returns the coords home, or
+// null to keep the mirror: a leg home that fails, or a way home that is just
+// the outbound reversed. Returns "superseded" if a newer route started.
+async function routeReturn(live, outboundCoords, gen) {
+    var back = [];
+    for (var j = live.length - 1; j >= 1; j--) {
+        var seg = await resolveSegment(live[j], live[j - 1], gen);
+        if (seg.superseded || gen !== _routeGen) return "superseded";
+        var r = seg.result;
+        if (!r || r.path.length < 1) return null;
+        pushAll(back, pathToCoords(r.path), back.length === 0 ? 0 : 1);
+    }
+    if (back.length < 2) return null;
+    var mirror = outboundCoords.slice().reverse();
+    if (mirror.length === back.length) {
+        var same = true;
+        for (var k = 0; k < back.length && same; k++) {
+            same = back[k][0] === mirror[k][0] && back[k][1] === mirror[k][1];
+        }
+        if (same) return null;
+    }
+    return back;
+}
+
 var _routeGen = 0;
 
 // A segment needs the Overpass gap-fill if the direct graph route is missing or
@@ -1039,6 +1084,10 @@ async function resolveSegment(fromWp, toWp, gen) {
     // endpoint was never resolved. Draw the red fallback and let the waypoint's
     // own resolution (or tap-to-retry) trigger the re-route.
     if (!fromWp.nodeKey || !toWp.nodeKey) return { result: null };
+    // Two pins on the same path node (a tap on an existing pin, or "closing"
+    // a route by hand) are a zero-length leg, not a failed one: the search's
+    // one-node path used to trip the gap-fill and draw a red "no connection".
+    if (fromWp.nodeKey === toWp.nodeKey) return { result: { dist: 0, path: [fromWp.nodeKey] } };
     var result = dijkstra(state.graph, fromWp.nodeKey, toWp.nodeKey);
     var straight = haversine(fromWp.lat, fromWp.lon, toWp.lat, toWp.lon);
     // Compare GEOMETRIC path length against the straight line — result.dist is
@@ -1061,11 +1110,7 @@ function finalizeRoute(allRouteCoords, routeOk) {
     else showBanner("");
     addMidpointMarkers();
     updateDistance();
-    var elevCoords = allRouteCoords;
-    if (state.mode === "outback" && allRouteCoords.length > 1) {
-        elevCoords = allRouteCoords.concat(allRouteCoords.slice().reverse().slice(1));
-    }
-    debouncedFetchElevation(elevCoords);
+    debouncedFetchElevation(withReturn(allRouteCoords));
     // The route changed, so the POI corridor did too. Debounced: a waypoint
     // drag re-finalises continuously and this collapses to one refresh.
     if (anyPoisVisible()) debouncedRefreshPois();
@@ -1140,6 +1185,12 @@ async function updateRoute() {
             state.routeLines.push(line);
             outlineCoords.push(segCoords);
             pushAll(allRouteCoords, segCoords, allRouteCoords.length === 0 ? 0 : 1);
+        } else if (result && result.path.length === 1) {
+            // Zero-length leg (two pins on one node): nothing to draw. Keep the
+            // segment slot so routeSegments stays one entry per leg.
+            var dot = pathToCoords(result.path);
+            state.routeSegments.push(dot);
+            if (allRouteCoords.length === 0) pushAll(allRouteCoords, dot, 0);
         } else {
             var fallback = [[fromWp.lat, fromWp.lon], [toWp.lat, toWp.lon]];
             state.routeSegments.push(fallback);
@@ -1150,13 +1201,28 @@ async function updateRoute() {
         }
     }
 
+    // Bike out-and-back: route the way home on its own. Drawn as a fainter
+    // dashed line, and only where it differs from the outbound reversed.
+    if (state.mode === "outback" && state.profile === "bike" && routeOk && live.length >= 2) {
+        var back = await routeReturn(live, allRouteCoords, gen);
+        if (back === "superseded" || gen !== _routeGen) return;
+        if (back) {
+            state.returnCoords = back;
+            state.returnLine = L.polyline(back, { color: "#6ee7b7", weight: 3, opacity: 0.6, dashArray: "4 8" }).addTo(state.map);
+            outlineCoords.push(back);
+        }
+    }
+
     // Loop mode: close the loop from last waypoint back to the first.
     if (state.mode === "loop" && live.length >= 2) {
         var lastWp = live[live.length-1], firstWp = live[0];
         var closeSeg = await resolveSegment(lastWp, firstWp, gen);
         if (closeSeg.superseded || gen !== _routeGen) return; // see the leg loop above
         var closeResult = closeSeg.result;
-        if (closeResult && closeResult.path.length > 1) {
+        if (closeResult && closeResult.path.length === 1) {
+            // The last pin is on the start's node: the loop is already closed.
+            state.closingCoords = null;
+        } else if (closeResult && closeResult.path.length > 1) {
             var closeCoords = pathToCoords(closeResult.path);
             state.closingCoords = closeCoords;
             state.closingLine = L.polyline(closeCoords, { color: "#6ee7b7", weight: 4, opacity: 0.6, dashArray: "10 6" }).addTo(state.map);
@@ -1330,8 +1396,8 @@ var POI_ROUTE_CORRIDOR_M = 400;
 
 // What the POI corridor measures against, as [lat, lon] polylines.
 //
-// Prefers the drawn route (out-and-back needs no mirrored geometry: the return
-// leg retraces the same corridor). Falls back to the waypoints themselves as
+// Prefers the drawn route (an out-and-back home that mirrors the outbound
+// retraces the same corridor; a bike one routed home on its own adds its line). Falls back to the waypoints themselves as
 // zero-length segments, so a single dropped pin still anchors the corridor —
 // otherwise one pin means no route, no lines, and filterPoisNearRoute reading
 // that as "don't filter" would put the whole city back on the map.
@@ -1346,6 +1412,10 @@ function poiAnchorLines() {
     }
     if (state.mode === "loop" && state.closingCoords && state.closingCoords.length > 1) {
         lines.push(state.closingCoords);
+    }
+    // A bike out-and-back's way home can take other streets.
+    if (state.mode === "outback" && state.returnCoords && state.returnCoords.length > 1) {
+        lines.push(state.returnCoords);
     }
     if (lines.length > 0) return lines;
     for (var w = 0; w < state.waypoints.length; w++) {
@@ -1507,7 +1577,14 @@ function updateDistance() {
     if (state.mode === "loop" && state.closingCoords) {
         var cl = state.closingCoords;
         for (var i = 1; i < cl.length; i++) total += haversine(cl[i-1][0], cl[i-1][1], cl[i][0], cl[i][1]);
-    } else if (state.mode === "outback") { total *= 2; }
+    } else if (state.mode === "outback") {
+        var back = state.returnCoords;
+        if (back && back.length > 1) {
+            for (var b = 1; b < back.length; b++) total += haversine(back[b-1][0], back[b-1][1], back[b][0], back[b][1]);
+        } else {
+            total *= 2;
+        }
+    }
     // oneway: use raw total as-is
 
     state.totalDistMetres = total;
@@ -1559,12 +1636,10 @@ function updateDistanceMarkers() {
         var cl = state.closingCoords;
         for (var ci = 1; ci < cl.length; ci++) coords.push(cl[ci]);
     }
-    // Out-and-back: mirror the coords (same construction as exportGPX) so the
-    // pills continue past the turnaround — updateDistance doubles the total,
-    // and without the return geometry markers stopped at the halfway point.
-    if (state.mode === "outback" && coords.length > 1) {
-        coords = coords.concat(coords.slice().reverse().slice(1));
-    }
+    // Out-and-back: add the way home (same construction as exportGPX) so the
+    // pills continue past the turnaround — updateDistance counts it too, and
+    // without the return geometry markers stopped at the halfway point.
+    coords = withReturn(coords);
     if (coords.length < 2) return;
 
     var accumulated = 0, nextMark = interval, markNum = intervalUnits;
@@ -1922,9 +1997,7 @@ async function exportGPX() {
         var cl = state.closingCoords;
         for (var i = 1; i < cl.length; i++) coords.push(cl[i]);
     }
-    if (state.mode === "outback" && coords.length > 1) {
-        coords = coords.concat(coords.slice().reverse().slice(1));
-    }
+    coords = withReturn(coords);
     var km = (state.totalDistMetres / 1000).toFixed(1);
     var date = new Date().toISOString().split("T")[0];
     var name = "legwork-" + date + "-" + km + "km";
@@ -2088,9 +2161,11 @@ function clearRouteLayers(keepWaypoints) {
     clearLayerArray("midpointMarkers");
     clearLayerArray("distanceMarkers");
     clearLayerSingle("closingLine");
+    clearLayerSingle("returnLine");
     clearLayerSingle("routeOutline");
     state.routeSegments = [];
     state.closingCoords = null;
+    state.returnCoords = null;
     if (!keepWaypoints) {
         for (var i = 0; i < state.waypoints.length; i++) state.map.removeLayer(state.waypoints[i].marker);
         state.waypoints = [];
@@ -2242,7 +2317,13 @@ function showGpsDot(lat, lon) {
 document.getElementById("locate-btn").addEventListener("click", function () {
     function startHere(lat, lon) {
         showGpsDot(lat, lon);
-        startRouteAt(lat, lon, { clear: true }); // clears the existing route
+        // With a route on the map, Locate only shows where you are: it used to
+        // clear the route, with no undo. With no route, it starts one here.
+        if (state.waypoints.length > 0) {
+            state.map.setView([lat, lon], Math.max(state.map.getZoom(), 15));
+            return;
+        }
+        startRouteAt(lat, lon, { clear: true });
     }
     if (navigator.geolocation) {
         navigator.geolocation.getCurrentPosition(
@@ -2886,15 +2967,38 @@ document.getElementById("unit-toggle").addEventListener("click", function () {
     state.useMiles = !state.useMiles;
     try { localStorage.setItem("lw:useMiles", state.useMiles ? "1" : "0"); } catch (e) {}
     document.getElementById("unit-label").textContent = state.useMiles ? "mi" : "km";
+    syncUnitLabel();
     updateDistance();
     // Re-render the elevation chart so its x-axis follows the active unit.
     if (state.lastElevationData.length > 1) updateElevation(state.lastElevationData);
 });
 
+// The menu's on/off rows are divs, so give them the keys a button has:
+// Enter or Space switches them, as a click does. role and tabindex are in
+// index.html; the sync functions keep aria-checked / aria-label current.
+function bindKeyboardToggle(id) {
+    var el = document.getElementById(id);
+    if (!el) return;
+    el.addEventListener("keydown", function (e) {
+        if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            el.click();
+        }
+    });
+}
+["unit-toggle", "cycling-toggle", "toilets-toggle", "water-toggle"].forEach(bindKeyboardToggle);
+function syncUnitLabel() {
+    var u = document.getElementById("unit-toggle");
+    if (u) u.setAttribute("aria-label", state.useMiles ? "Units: miles. Switch to kilometres" : "Units: kilometres. Switch to miles");
+}
+syncUnitLabel();
+
 // ── Cycling toggle (in menu) ──────────────────────────
 function syncCyclingLabel() {
     var c = document.getElementById("cycling-label");
     if (c) c.textContent = state.profile === "bike" ? "On" : "Off";
+    var row = document.getElementById("cycling-toggle");
+    if (row) row.setAttribute("aria-checked", state.profile === "bike" ? "true" : "false");
 }
 syncCyclingLabel();
 document.getElementById("cycling-toggle").addEventListener("click", function () {
@@ -2911,6 +3015,9 @@ function syncPoiLabels() {
     var w = document.getElementById("water-label");
     if (t) t.textContent = state.showToilets ? "On" : "Off";
     if (w) w.textContent = state.showWater ? "On" : "Off";
+    var tr = document.getElementById("toilets-toggle"), wr = document.getElementById("water-toggle");
+    if (tr) tr.setAttribute("aria-checked", state.showToilets ? "true" : "false");
+    if (wr) wr.setAttribute("aria-checked", state.showWater ? "true" : "false");
 }
 syncPoiLabels();
 // Turning a POI type on before any pin exists is a legitimate no-op now, and a
@@ -2943,7 +3050,7 @@ function autoDetectUnits(lat, lon) {
     // The user's explicit toggle beats geo-detection — without this, a manual
     // override reset on every boot.
     try { if (localStorage.getItem("lw:useMiles") !== null) return; } catch (e) {}
-    fetchWithTimeout("https://photon.komoot.io/reverse?lat=" + lat + "&lon=" + lon + "&limit=1", null, 10000)
+    fetchWithTimeout("https://photon.komoot.io/reverse?lat=" + coarseCoord(lat, 1) + "&lon=" + coarseCoord(lon, 1) + "&limit=1", null, 10000)
         .then(function (r) { return r.json(); })
         .then(function (data) {
             var feat = (data.features || [])[0];
@@ -2952,6 +3059,7 @@ function autoDetectUnits(lat, lon) {
                 if (MILES_COUNTRIES.indexOf(code) !== -1) {
                     state.useMiles = true;
                     document.getElementById("unit-label").textContent = "mi";
+                    syncUnitLabel();
                     updateDistance();
                     // Same chart refresh as the manual toggle — this reply can
                     // land after the chart drew, leaving its axis in km.
@@ -3130,7 +3238,7 @@ function saveNamedRoute() {
 
     var startWp = state.waypoints[0];
     if (navigator.onLine) {
-        fetchWithTimeout("https://photon.komoot.io/reverse?lat=" + startWp.lat + "&lon=" + startWp.lon + "&limit=1", null, 10000)
+        fetchWithTimeout("https://photon.komoot.io/reverse?lat=" + coarseCoord(startWp.lat, 2) + "&lon=" + coarseCoord(startWp.lon, 2) + "&limit=1", null, 10000)
             .then(function (r) { return r.json(); })
             .then(function (data) {
                 var feat = (data.features || [])[0];
@@ -3250,7 +3358,7 @@ async function autoSaveSharedRoute() {
     // Async geocode replacement of the placeholder name.
     var startWp = state.waypoints[0];
     if (navigator.onLine) {
-        fetchWithTimeout("https://photon.komoot.io/reverse?lat=" + startWp.lat + "&lon=" + startWp.lon + "&limit=1", null, 10000)
+        fetchWithTimeout("https://photon.komoot.io/reverse?lat=" + coarseCoord(startWp.lat, 2) + "&lon=" + coarseCoord(startWp.lon, 2) + "&limit=1", null, 10000)
             .then(function (r) { return r.json(); })
             .then(function (data) {
                 var feat = (data.features || [])[0];

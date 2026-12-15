@@ -109,7 +109,7 @@ async function loadTilesFromList(cityId, manifestVersion, tiles, opts) {
         }
     }
 
-    if (toFetch.length === 0) return { fetched: 0, cached: cachedCount };
+    if (toFetch.length === 0) return { fetched: 0, cached: cachedCount, failed: 0 };
 
     if (opts && opts.banner !== false) {
         var suburbs = [];
@@ -123,9 +123,10 @@ async function loadTilesFromList(cityId, manifestVersion, tiles, opts) {
     }
 
     var loaded = 0;
+    var failed = 0;
     var total = toFetch.length;
     var showProgress = opts && opts.progress;
-    var promises = toFetch.map(function (tile) {
+    function fetchTile(tile) {
         // ?v= makes each build a distinct URL. Without it the service worker's
         // stale-first tile cache answered a post-rebuild fetch with the OLD
         // file, which was then stored in IndexedDB under the NEW version key
@@ -145,14 +146,28 @@ async function loadTilesFromList(cityId, manifestVersion, tiles, opts) {
             if (showProgress && loaded < total) {
                 showBanner("Loaded " + loaded + "/" + total + " areas...", "loading");
             }
-        }).catch(function (e) {
-            console.warn("Tile fetch failed: " + tile.file, e.message);
+        });
+    }
+    // One retry per failed tile. A tile that silently failed used to leave a
+    // hole in the graph (odd detours, no message) while the load still
+    // reported success, because any one tile loading counted as done.
+    var promises = toFetch.map(function (tile) {
+        return fetchTile(tile).catch(function (e) {
+            console.warn("Tile fetch failed, retrying: " + tile.file, e.message);
+            return new Promise(function (r) { setTimeout(r, TILE_RETRY_MS); }).then(function () {
+                return fetchTile(tile);
+            }).catch(function (e2) {
+                failed++;
+                console.warn("Tile fetch failed: " + tile.file, e2.message);
+            });
         });
     });
 
     await Promise.all(promises);
-    return { fetched: loaded, cached: cachedCount };
+    return { fetched: loaded, cached: cachedCount, failed: failed };
 }
+
+var TILE_RETRY_MS = 1500;
 
 // radiusKm (optional, default 5): the loop chip asks for more ground before a long
 // loop (loopGroundKm in routing.js). Tiles already in the graph cost nothing.
@@ -167,7 +182,13 @@ async function loadTilesForLocation(lat, lon, radiusKm) {
     if (tiles.length === 0) return false;
 
     var result = await loadTilesFromList(match.id, manifest.version, tiles, { progress: true });
-    showBanner("");
+    // Some tiles loaded but others failed even after a retry: route on what
+    // loaded, but say so, since the gaps show up as odd detours.
+    if (result.failed > 0 && result.fetched + result.cached > 0) {
+        showBanner("Some nearby paths didn't load, so routes here may detour. Check your connection and reload to try again.");
+    } else {
+        showBanner("");
+    }
     console.log("Loaded " + result.fetched + "/" + tiles.length + " tiles for " + match.city.name +
         " (" + result.cached + " from cache)");
     // 0 fetched + 0 cached = every tile fetch failed (offline, tile host down).
@@ -587,34 +608,19 @@ function applyPaths(geojson, opts) {
     }
 
     var newFeatures = [];
+    var batch = {};
     for (var i = 0; i < geojson.features.length; i++) {
         var id = geojson.features[i].properties.id;
-        if (!state.seenIds[id]) {
-            state.seenIds[id] = true;
+        if (!state.seenIds[id] && !batch[id]) {
+            batch[id] = true;
             newFeatures.push(geojson.features[i]);
         }
     }
 
     if (newFeatures.length === 0) return; // and leave state.graph unset: "graph exists" means "paths are loaded"
 
-    if (!state.pathFeatures) {
-        state.pathFeatures = { type: "FeatureCollection", features: newFeatures };
-    } else {
-        state.pathFeatures.features.push.apply(state.pathFeatures.features, newFeatures);
-    }
-
-    if (!(opts && opts.skipRender)) {
-        if (!state.pathLayer) {
-            state.pathLayer = L.geoJSON(null, {
-                style: pathStyles.style,
-                onEachFeature: pathStyles.tooltip,
-            }).addTo(state.map);
-        }
-        var newGeo = { type: "FeatureCollection", features: newFeatures };
-        state.pathLayer.addData(newGeo);
-    }
-
     var g = ensureGraph(); // feeds a new graph every node attribute merged above
+
     var profile = routingProfile(state.profile || "run");
     for (var f = 0; f < newFeatures.length; f++) {
         var props = newFeatures[f].properties;
@@ -650,6 +656,28 @@ function applyPaths(geojson, opts) {
             if (cost.rev !== null) g.addEdge(v, u, cost.rev, rise < 0 ? -rise : 0, main);
         }
     }
+
+    // A plain loop, not push.apply: apply passes every way as an argument and
+    // a big live-Overpass load blew the engine's call-stack limit.
+    if (!state.pathFeatures) state.pathFeatures = { type: "FeatureCollection", features: [] };
+    var all = state.pathFeatures.features;
+    for (var m = 0; m < newFeatures.length; m++) all.push(newFeatures[m]);
+
+    if (!(opts && opts.skipRender)) {
+        if (!state.pathLayer) {
+            state.pathLayer = L.geoJSON(null, {
+                style: pathStyles.style,
+                onEachFeature: pathStyles.tooltip,
+            }).addTo(state.map);
+        }
+        var newGeo = { type: "FeatureCollection", features: newFeatures };
+        state.pathLayer.addData(newGeo);
+    }
+
+    // Mark the ways seen, and keep them, only once they are in the graph.
+    // Marked first, a load that threw part-way left them "seen", so its retry
+    // added nothing and the hole stayed for the session.
+    for (var s2 = 0; s2 < newFeatures.length; s2++) state.seenIds[newFeatures[s2].properties.id] = true;
 
     console.log("Graph: " + g.nNodes + " nodes (+" + newFeatures.length + " ways)");
 }
