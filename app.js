@@ -438,6 +438,13 @@ function updateActiveItem(items, idx, input) {
     }
 }
 
+// Positions sent to third-party geocoders (Photon) are rounded first. They
+// only need a rough area: a search bias, a country for km or miles, a suburb
+// to name a saved route. 1 dp is about 11 km, 2 dp about 1 km.
+function coarseCoord(x, dp) {
+    return Number(x).toFixed(dp);
+}
+
 async function fetchSuggestions(query) {
     var list = document.getElementById("autocomplete-list");
     // Cancel any in-flight suggestion request so slow responses can't overwrite fast ones.
@@ -448,7 +455,7 @@ async function fetchSuggestions(query) {
         var center = state.map ? state.map.getCenter() : { lat: -31.95, lng: 115.86 };
         var resp = await fetch(
             "https://photon.komoot.io/api/?q=" + encodeURIComponent(query) +
-            "&limit=5&lat=" + center.lat + "&lon=" + center.lng,
+            "&limit=5&lat=" + coarseCoord(center.lat, 1) + "&lon=" + coarseCoord(center.lng, 1),
             { signal: ctl.signal }
         );
         if (!resp.ok) return;
@@ -501,7 +508,7 @@ async function geocodeAddress(opts) {
         var center = state.map ? state.map.getCenter() : { lat: -31.95, lng: 115.86 };
         var resp = await fetchWithTimeout(
             "https://photon.komoot.io/api/?q=" + encodeURIComponent(q) +
-            "&limit=1&lat=" + center.lat + "&lon=" + center.lng,
+            "&limit=1&lat=" + coarseCoord(center.lat, 1) + "&lon=" + coarseCoord(center.lng, 1),
             null, 10000
         );
         if (!resp.ok) { showBanner("Address not found"); return; }
@@ -1039,6 +1046,10 @@ async function resolveSegment(fromWp, toWp, gen) {
     // endpoint was never resolved. Draw the red fallback and let the waypoint's
     // own resolution (or tap-to-retry) trigger the re-route.
     if (!fromWp.nodeKey || !toWp.nodeKey) return { result: null };
+    // Two pins on the same path node (a tap on an existing pin, or "closing"
+    // a route by hand) are a zero-length leg, not a failed one: the search's
+    // one-node path used to trip the gap-fill and draw a red "no connection".
+    if (fromWp.nodeKey === toWp.nodeKey) return { result: { dist: 0, path: [fromWp.nodeKey] } };
     var result = dijkstra(state.graph, fromWp.nodeKey, toWp.nodeKey);
     var straight = haversine(fromWp.lat, fromWp.lon, toWp.lat, toWp.lon);
     // Compare GEOMETRIC path length against the straight line — result.dist is
@@ -1140,6 +1151,12 @@ async function updateRoute() {
             state.routeLines.push(line);
             outlineCoords.push(segCoords);
             pushAll(allRouteCoords, segCoords, allRouteCoords.length === 0 ? 0 : 1);
+        } else if (result && result.path.length === 1) {
+            // Zero-length leg (two pins on one node): nothing to draw. Keep the
+            // segment slot so routeSegments stays one entry per leg.
+            var dot = pathToCoords(result.path);
+            state.routeSegments.push(dot);
+            if (allRouteCoords.length === 0) pushAll(allRouteCoords, dot, 0);
         } else {
             var fallback = [[fromWp.lat, fromWp.lon], [toWp.lat, toWp.lon]];
             state.routeSegments.push(fallback);
@@ -1156,7 +1173,10 @@ async function updateRoute() {
         var closeSeg = await resolveSegment(lastWp, firstWp, gen);
         if (closeSeg.superseded || gen !== _routeGen) return; // see the leg loop above
         var closeResult = closeSeg.result;
-        if (closeResult && closeResult.path.length > 1) {
+        if (closeResult && closeResult.path.length === 1) {
+            // The last pin is on the start's node: the loop is already closed.
+            state.closingCoords = null;
+        } else if (closeResult && closeResult.path.length > 1) {
             var closeCoords = pathToCoords(closeResult.path);
             state.closingCoords = closeCoords;
             state.closingLine = L.polyline(closeCoords, { color: "#6ee7b7", weight: 4, opacity: 0.6, dashArray: "10 6" }).addTo(state.map);
@@ -2886,15 +2906,38 @@ document.getElementById("unit-toggle").addEventListener("click", function () {
     state.useMiles = !state.useMiles;
     try { localStorage.setItem("lw:useMiles", state.useMiles ? "1" : "0"); } catch (e) {}
     document.getElementById("unit-label").textContent = state.useMiles ? "mi" : "km";
+    syncUnitLabel();
     updateDistance();
     // Re-render the elevation chart so its x-axis follows the active unit.
     if (state.lastElevationData.length > 1) updateElevation(state.lastElevationData);
 });
 
+// The menu's on/off rows are divs, so give them the keys a button has:
+// Enter or Space switches them, as a click does. role and tabindex are in
+// index.html; the sync functions keep aria-checked / aria-label current.
+function bindKeyboardToggle(id) {
+    var el = document.getElementById(id);
+    if (!el) return;
+    el.addEventListener("keydown", function (e) {
+        if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            el.click();
+        }
+    });
+}
+["unit-toggle", "cycling-toggle", "toilets-toggle", "water-toggle"].forEach(bindKeyboardToggle);
+function syncUnitLabel() {
+    var u = document.getElementById("unit-toggle");
+    if (u) u.setAttribute("aria-label", state.useMiles ? "Units: miles. Switch to kilometres" : "Units: kilometres. Switch to miles");
+}
+syncUnitLabel();
+
 // ── Cycling toggle (in menu) ──────────────────────────
 function syncCyclingLabel() {
     var c = document.getElementById("cycling-label");
     if (c) c.textContent = state.profile === "bike" ? "On" : "Off";
+    var row = document.getElementById("cycling-toggle");
+    if (row) row.setAttribute("aria-checked", state.profile === "bike" ? "true" : "false");
 }
 syncCyclingLabel();
 document.getElementById("cycling-toggle").addEventListener("click", function () {
@@ -2911,6 +2954,9 @@ function syncPoiLabels() {
     var w = document.getElementById("water-label");
     if (t) t.textContent = state.showToilets ? "On" : "Off";
     if (w) w.textContent = state.showWater ? "On" : "Off";
+    var tr = document.getElementById("toilets-toggle"), wr = document.getElementById("water-toggle");
+    if (tr) tr.setAttribute("aria-checked", state.showToilets ? "true" : "false");
+    if (wr) wr.setAttribute("aria-checked", state.showWater ? "true" : "false");
 }
 syncPoiLabels();
 // Turning a POI type on before any pin exists is a legitimate no-op now, and a
@@ -2943,7 +2989,7 @@ function autoDetectUnits(lat, lon) {
     // The user's explicit toggle beats geo-detection — without this, a manual
     // override reset on every boot.
     try { if (localStorage.getItem("lw:useMiles") !== null) return; } catch (e) {}
-    fetchWithTimeout("https://photon.komoot.io/reverse?lat=" + lat + "&lon=" + lon + "&limit=1", null, 10000)
+    fetchWithTimeout("https://photon.komoot.io/reverse?lat=" + coarseCoord(lat, 1) + "&lon=" + coarseCoord(lon, 1) + "&limit=1", null, 10000)
         .then(function (r) { return r.json(); })
         .then(function (data) {
             var feat = (data.features || [])[0];
@@ -2952,6 +2998,7 @@ function autoDetectUnits(lat, lon) {
                 if (MILES_COUNTRIES.indexOf(code) !== -1) {
                     state.useMiles = true;
                     document.getElementById("unit-label").textContent = "mi";
+                    syncUnitLabel();
                     updateDistance();
                     // Same chart refresh as the manual toggle — this reply can
                     // land after the chart drew, leaving its axis in km.
@@ -3130,7 +3177,7 @@ function saveNamedRoute() {
 
     var startWp = state.waypoints[0];
     if (navigator.onLine) {
-        fetchWithTimeout("https://photon.komoot.io/reverse?lat=" + startWp.lat + "&lon=" + startWp.lon + "&limit=1", null, 10000)
+        fetchWithTimeout("https://photon.komoot.io/reverse?lat=" + coarseCoord(startWp.lat, 2) + "&lon=" + coarseCoord(startWp.lon, 2) + "&limit=1", null, 10000)
             .then(function (r) { return r.json(); })
             .then(function (data) {
                 var feat = (data.features || [])[0];
@@ -3250,7 +3297,7 @@ async function autoSaveSharedRoute() {
     // Async geocode replacement of the placeholder name.
     var startWp = state.waypoints[0];
     if (navigator.onLine) {
-        fetchWithTimeout("https://photon.komoot.io/reverse?lat=" + startWp.lat + "&lon=" + startWp.lon + "&limit=1", null, 10000)
+        fetchWithTimeout("https://photon.komoot.io/reverse?lat=" + coarseCoord(startWp.lat, 2) + "&lon=" + coarseCoord(startWp.lon, 2) + "&limit=1", null, 10000)
             .then(function (r) { return r.json(); })
             .then(function (data) {
                 var feat = (data.features || [])[0];
