@@ -22,8 +22,10 @@ var state = {
     // repaints the hotline, and every later distance/export/midpoint read
     // needs the coords to survive that.
     closingCoords: null,
+    returnCoords: null, // bike out-and-back: the return routed on its own (null = mirror)
     routeLines: [],
     closingLine: null,
+    returnLine: null,
     mode: "loop",
     elevationChart: null,
     pathFeatures: null,
@@ -1029,6 +1031,42 @@ function pushAll(dst, src, start) {
     for (var i = start || 0; i < src.length; i++) dst.push(src[i]);
 }
 
+// The whole out-and-back as one line: the outbound, then the way home. On a
+// bike the way home is routed on its own (one-ways can send it elsewhere), so
+// use that when routeReturn found one; otherwise it is the outbound reversed.
+function withReturn(coords) {
+    if (state.mode !== "outback" || coords.length < 2) return coords;
+    var back = state.returnCoords;
+    if (back && back.length > 1) return coords.concat(back.slice(1));
+    return coords.concat(coords.slice().reverse().slice(1));
+}
+
+// Bike out-and-back: route each leg home in reverse (last pin back to the
+// first) rather than mirroring the outbound, which rode the wrong way down any
+// one-way it used and understated the distance. Returns the coords home, or
+// null to keep the mirror: a leg home that fails, or a way home that is just
+// the outbound reversed. Returns "superseded" if a newer route started.
+async function routeReturn(live, outboundCoords, gen) {
+    var back = [];
+    for (var j = live.length - 1; j >= 1; j--) {
+        var seg = await resolveSegment(live[j], live[j - 1], gen);
+        if (seg.superseded || gen !== _routeGen) return "superseded";
+        var r = seg.result;
+        if (!r || r.path.length < 1) return null;
+        pushAll(back, pathToCoords(r.path), back.length === 0 ? 0 : 1);
+    }
+    if (back.length < 2) return null;
+    var mirror = outboundCoords.slice().reverse();
+    if (mirror.length === back.length) {
+        var same = true;
+        for (var k = 0; k < back.length && same; k++) {
+            same = back[k][0] === mirror[k][0] && back[k][1] === mirror[k][1];
+        }
+        if (same) return null;
+    }
+    return back;
+}
+
 var _routeGen = 0;
 
 // A segment needs the Overpass gap-fill if the direct graph route is missing or
@@ -1072,11 +1110,7 @@ function finalizeRoute(allRouteCoords, routeOk) {
     else showBanner("");
     addMidpointMarkers();
     updateDistance();
-    var elevCoords = allRouteCoords;
-    if (state.mode === "outback" && allRouteCoords.length > 1) {
-        elevCoords = allRouteCoords.concat(allRouteCoords.slice().reverse().slice(1));
-    }
-    debouncedFetchElevation(elevCoords);
+    debouncedFetchElevation(withReturn(allRouteCoords));
     // The route changed, so the POI corridor did too. Debounced: a waypoint
     // drag re-finalises continuously and this collapses to one refresh.
     if (anyPoisVisible()) debouncedRefreshPois();
@@ -1164,6 +1198,18 @@ async function updateRoute() {
             state.routeLines.push(fline);
             pushAll(allRouteCoords, fallback, allRouteCoords.length === 0 ? 0 : 1);
             routeOk = false;
+        }
+    }
+
+    // Bike out-and-back: route the way home on its own. Drawn as a fainter
+    // dashed line, and only where it differs from the outbound reversed.
+    if (state.mode === "outback" && state.profile === "bike" && routeOk && live.length >= 2) {
+        var back = await routeReturn(live, allRouteCoords, gen);
+        if (back === "superseded" || gen !== _routeGen) return;
+        if (back) {
+            state.returnCoords = back;
+            state.returnLine = L.polyline(back, { color: "#6ee7b7", weight: 3, opacity: 0.6, dashArray: "4 8" }).addTo(state.map);
+            outlineCoords.push(back);
         }
     }
 
@@ -1350,8 +1396,8 @@ var POI_ROUTE_CORRIDOR_M = 400;
 
 // What the POI corridor measures against, as [lat, lon] polylines.
 //
-// Prefers the drawn route (out-and-back needs no mirrored geometry: the return
-// leg retraces the same corridor). Falls back to the waypoints themselves as
+// Prefers the drawn route (an out-and-back home that mirrors the outbound
+// retraces the same corridor; a bike one routed home on its own adds its line). Falls back to the waypoints themselves as
 // zero-length segments, so a single dropped pin still anchors the corridor —
 // otherwise one pin means no route, no lines, and filterPoisNearRoute reading
 // that as "don't filter" would put the whole city back on the map.
@@ -1366,6 +1412,10 @@ function poiAnchorLines() {
     }
     if (state.mode === "loop" && state.closingCoords && state.closingCoords.length > 1) {
         lines.push(state.closingCoords);
+    }
+    // A bike out-and-back's way home can take other streets.
+    if (state.mode === "outback" && state.returnCoords && state.returnCoords.length > 1) {
+        lines.push(state.returnCoords);
     }
     if (lines.length > 0) return lines;
     for (var w = 0; w < state.waypoints.length; w++) {
@@ -1527,7 +1577,14 @@ function updateDistance() {
     if (state.mode === "loop" && state.closingCoords) {
         var cl = state.closingCoords;
         for (var i = 1; i < cl.length; i++) total += haversine(cl[i-1][0], cl[i-1][1], cl[i][0], cl[i][1]);
-    } else if (state.mode === "outback") { total *= 2; }
+    } else if (state.mode === "outback") {
+        var back = state.returnCoords;
+        if (back && back.length > 1) {
+            for (var b = 1; b < back.length; b++) total += haversine(back[b-1][0], back[b-1][1], back[b][0], back[b][1]);
+        } else {
+            total *= 2;
+        }
+    }
     // oneway: use raw total as-is
 
     state.totalDistMetres = total;
@@ -1579,12 +1636,10 @@ function updateDistanceMarkers() {
         var cl = state.closingCoords;
         for (var ci = 1; ci < cl.length; ci++) coords.push(cl[ci]);
     }
-    // Out-and-back: mirror the coords (same construction as exportGPX) so the
-    // pills continue past the turnaround — updateDistance doubles the total,
-    // and without the return geometry markers stopped at the halfway point.
-    if (state.mode === "outback" && coords.length > 1) {
-        coords = coords.concat(coords.slice().reverse().slice(1));
-    }
+    // Out-and-back: add the way home (same construction as exportGPX) so the
+    // pills continue past the turnaround — updateDistance counts it too, and
+    // without the return geometry markers stopped at the halfway point.
+    coords = withReturn(coords);
     if (coords.length < 2) return;
 
     var accumulated = 0, nextMark = interval, markNum = intervalUnits;
@@ -1942,9 +1997,7 @@ async function exportGPX() {
         var cl = state.closingCoords;
         for (var i = 1; i < cl.length; i++) coords.push(cl[i]);
     }
-    if (state.mode === "outback" && coords.length > 1) {
-        coords = coords.concat(coords.slice().reverse().slice(1));
-    }
+    coords = withReturn(coords);
     var km = (state.totalDistMetres / 1000).toFixed(1);
     var date = new Date().toISOString().split("T")[0];
     var name = "legwork-" + date + "-" + km + "km";
@@ -2108,9 +2161,11 @@ function clearRouteLayers(keepWaypoints) {
     clearLayerArray("midpointMarkers");
     clearLayerArray("distanceMarkers");
     clearLayerSingle("closingLine");
+    clearLayerSingle("returnLine");
     clearLayerSingle("routeOutline");
     state.routeSegments = [];
     state.closingCoords = null;
+    state.returnCoords = null;
     if (!keepWaypoints) {
         for (var i = 0; i < state.waypoints.length; i++) state.map.removeLayer(state.waypoints[i].marker);
         state.waypoints = [];
@@ -2262,7 +2317,13 @@ function showGpsDot(lat, lon) {
 document.getElementById("locate-btn").addEventListener("click", function () {
     function startHere(lat, lon) {
         showGpsDot(lat, lon);
-        startRouteAt(lat, lon, { clear: true }); // clears the existing route
+        // With a route on the map, Locate only shows where you are: it used to
+        // clear the route, with no undo. With no route, it starts one here.
+        if (state.waypoints.length > 0) {
+            state.map.setView([lat, lon], Math.max(state.map.getZoom(), 15));
+            return;
+        }
+        startRouteAt(lat, lon, { clear: true });
     }
     if (navigator.geolocation) {
         navigator.geolocation.getCurrentPosition(

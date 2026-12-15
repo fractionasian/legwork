@@ -146,3 +146,63 @@ test("'What Legwork counts' mentions the city count and what a short link keeps"
   assert.match(box, /short link/i);
   assert.doesNotMatch(box, /Nothing it stores includes your IP address, your route's shape/);
 });
+
+// Bike out-and-back: the way home is routed, not mirrored (Peter, 2026-12-15).
+function returnSandbox(legs) {
+  // legs: "from>to" -> path of node keys "lat,lon"
+  const ctx = vm.createContext({
+    console: quiet, _routeGen: 1, state: { mode: "outback", returnCoords: null },
+    resolveSegment: async (a, b) => ({ result: legs[a.nodeKey + ">" + b.nodeKey] ? { path: legs[a.nodeKey + ">" + b.nodeKey] } : null }),
+    pathToCoords: (p) => p.map((k) => k.split(",").map(Number)),
+  });
+  vm.runInContext(appFunction("pushAll") + appFunction("withReturn") + appFunction("routeReturn"), ctx);
+  return ctx;
+}
+const pin = (k) => ({ nodeKey: k });
+
+test("bike out-and-back: a one-way that sends the way home elsewhere is used, and counted", async () => {
+  const ctx = returnSandbox({
+    "0,0>0,2": ["0,0", "0,1", "0,2"],               // outbound uses the one-way via 0,1
+    "0,2>0,0": ["0,2", "1,2", "1,1", "1,0", "0,0"],   // legal way home goes round
+  });
+  const out = [[0, 0], [0, 1], [0, 2]];
+  const back = await ctx.routeReturn([pin("0,0"), pin("0,2")], out, 1);
+  assert.equal(JSON.stringify(back), JSON.stringify([[0, 2], [1, 2], [1, 1], [1, 0], [0, 0]]));
+  ctx.state.returnCoords = back;
+  assert.equal(ctx.withReturn(out).length, 3 + 4, "the whole trip is the outbound then the routed way home");
+});
+
+test("bike out-and-back: a way home that is just the outbound reversed keeps the mirror", async () => {
+  const ctx = returnSandbox({ "0,2>0,0": ["0,2", "0,1", "0,0"] });
+  assert.equal(await ctx.routeReturn([pin("0,0"), pin("0,2")], [[0, 0], [0, 1], [0, 2]], 1), null);
+});
+
+test("bike out-and-back: a leg home that fails falls back to the mirror", async () => {
+  const ctx = returnSandbox({});
+  assert.equal(await ctx.routeReturn([pin("0,0"), pin("0,2")], [[0, 0], [0, 2]], 1), null);
+  ctx.state.returnCoords = null;
+  assert.equal(JSON.stringify(ctx.withReturn([[0, 0], [0, 2]])), "[[0,0],[0,2],[0,0]]");
+});
+
+test("bike out-and-back: several pins are routed home in reverse order", async () => {
+  const ctx = returnSandbox({ "0,4>0,2": ["0,4", "1,3", "0,2"], "0,2>0,0": ["0,2", "1,1", "0,0"] });
+  const back = await ctx.routeReturn([pin("0,0"), pin("0,2"), pin("0,4")], [[0, 0], [0, 2], [0, 4]], 1);
+  assert.equal(JSON.stringify(back), JSON.stringify([[0, 4], [1, 3], [0, 2], [1, 1], [0, 0]]));
+});
+
+test("updateRoute routes the way home only for bike out-and-backs, and distance counts it", () => {
+  const ur = appFunction("updateRoute");
+  assert.match(ur, /state\.mode === "outback" && state\.profile === "bike"[^\n]*\n\s*var back = await routeReturn/);
+  assert.match(appFunction("updateDistance"), /state\.returnCoords/);
+  for (const f of ["finalizeRoute", "exportGPX", "updateDistanceMarkers"]) {
+    let body; try { body = appFunction(f); } catch { continue; }
+    assert.doesNotMatch(body, /slice\(\)\.reverse\(\)\.slice\(1\)/, f + " goes through withReturn");
+  }
+});
+
+test("Locate with a route on the map only moves the map", () => {
+  const src = read("app.js");
+  const at = src.indexOf('getElementById("locate-btn").addEventListener');
+  const handler = src.slice(at, src.indexOf("\n});", at));
+  assert.match(handler, /if \(state\.waypoints\.length > 0\) \{\s*state\.map\.setView/);
+});
