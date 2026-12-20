@@ -26,6 +26,19 @@ const OVERPASS_ENDPOINTS = [
 
 function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
 
+// An Overpass server that is busy or broken can answer 200 with an HTML or
+// XML error page. resp.json() then fails with "Unexpected token '<'", which
+// hides what the server said. Keep the start of the page in the error so a
+// failed build's log shows the reason.
+function parseJSONBody(text) {
+    try {
+        return JSON.parse(text);
+    } catch {
+        const said = text.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim().slice(0, 200);
+        throw new Error(`not JSON: ${said || "(empty body)"}`);
+    }
+}
+
 async function fetchJSON(url, opts, retries = 3) {
     // User-Agent alone resolves the 406 from Overpass; avoid Accept so strict
     // mirrors don't reject on content-negotiation.
@@ -48,7 +61,7 @@ async function fetchJSON(url, opts, retries = 3) {
                 }
             }
             if (!resp.ok) throw new Error(`HTTP ${resp.status}: ${url}`);
-            return resp.json();
+            return parseJSONBody(await resp.text());
         } catch (e) {
             // Retry any network-layer error. HTTP-level errors were handled above.
             if (attempt < retries) {
@@ -520,6 +533,35 @@ function parseArgs(argv) {
     return args;
 }
 
+// overpass-api.de's 502s come in bursts of a few minutes. On 2026-12-06,
+// -13 and -20 one or two cities each week fell inside a burst (London and
+// Singapore, then Brisbane twice) while the other cities built, and the
+// fallback endpoints failed too, so the run went red. A second try after the
+// rest of the run, and a pause, gets past most bursts. A city that fails
+// both times still keeps its previous tiles and turns the run red.
+const RETRY_PAUSE_MS = 3 * 60 * 1000;
+
+async function buildAll(cities, buildOne, { pauseMs, retryPauseMs, wait = sleep, log = console.log }) {
+    async function pass(list) {
+        const failedHere = [];
+        for (let i = 0; i < list.length; i++) {
+            if (!(await buildOne(list[i]))) failedHere.push(list[i]);
+            if (i < list.length - 1) {
+                log(`\n  Waiting ${pauseMs / 1000}s before next Overpass query...`);
+                await wait(pauseMs);
+            }
+        }
+        return failedHere;
+    }
+    let failed = await pass(cities);
+    if (failed.length) {
+        log(`\n  Failed: ${failed.map(c => c.name).join(", ")}. Trying again in ${retryPauseMs / 60000} min...`);
+        await wait(retryPauseMs);
+        failed = await pass(failed);
+    }
+    return failed.map(c => c.id);
+}
+
 async function main() {
     const args = parseArgs(process.argv.slice(2));
     const dataDir = path.join(__dirname, "..", "data");
@@ -574,9 +616,9 @@ async function main() {
         }
     }
 
-    const failed = [];
-    for (let i = 0; i < cities.length; i++) {
-        const city = cities[i];
+    // Builds one city into the manifest. True if it built, false if it failed
+    // and kept its previous tiles (or was left out, with none to keep).
+    async function buildOne(city) {
         const prevCity = previousManifest && previousManifest.cities && previousManifest.cities[city.id];
         const prevBoundsMatch = prevCity && JSON.stringify(prevCity.bounds) === JSON.stringify(city.bounds);
         // A label the cache holds is reused verbatim, so a change to how labels
@@ -598,15 +640,15 @@ async function main() {
                 suburbCache,
             });
         } catch (e) {
-            failed.push(city.id);
             if (prevCity) {
                 manifest.cities[city.id] = prevCity;
                 console.log(`  ${city.name} FAILED — keeping previous tiles (content ${prevCity.content || "?"}): ${e.message}`);
             } else {
                 console.log(`  ${city.name} FAILED — no previous tiles, city omitted from manifest: ${e.message}`);
             }
+            return false;
         }
-        if (result) manifest.cities[city.id] = {
+        manifest.cities[city.id] = {
             name: city.name,
             bounds: city.bounds,
             tileSize: TILE_SIZE,
@@ -614,13 +656,15 @@ async function main() {
             content: result.content,
             tiles: result.tiles,
         };
-        if (result && result.pois) manifest.cities[city.id].pois = result.pois;
-        if (i < cities.length - 1) {
-            // Spacing Overpass queries — individual endpoints rate-limit per-IP.
-            console.log("\n  Waiting 30s before next Overpass query...");
-            await sleep(30000);
-        }
+        if (result.pois) manifest.cities[city.id].pois = result.pois;
+        return true;
     }
+
+    const failed = await buildAll(cities, buildOne, {
+        // Spacing Overpass queries — individual endpoints rate-limit per-IP.
+        pauseMs: 30000,
+        retryPauseMs: RETRY_PAUSE_MS,
+    });
 
     // Nothing built at all: leave the previous manifest in place and fail
     // outright — there is nothing new to publish.
@@ -651,7 +695,7 @@ async function main() {
 
 // Guarded so the labelling helpers can be imported and tested without the
 // script running a full Overpass build on require.
-module.exports = { suburbsForTile, loadSuburbPolygons, pointInRing, reverseGeocode, gridSteps, splitIntoTiles, compactFeature };
+module.exports = { suburbsForTile, loadSuburbPolygons, pointInRing, reverseGeocode, gridSteps, splitIntoTiles, compactFeature, buildAll, parseJSONBody };
 
 if (require.main !== module) return;
 
