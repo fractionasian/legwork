@@ -1,4 +1,5 @@
 @~/.claude/principles/coding.md
+@docs/principles.md
 
 # Legwork — running and cycling route planner (legwork.day)
 
