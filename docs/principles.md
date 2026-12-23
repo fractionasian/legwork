@@ -1,6 +1,6 @@
 # Legwork: Peter's standing rules
 
-Loaded at the start of every session by `CLAUDE.md`. Each line ends with where it came from. If a line here conflicts with `CLAUDE.md`, stop and ask Peter which one is right.
+Loaded at the start of every session by `CLAUDE.md`. Each line ends with where it came from; Working habits gives its source, and what it yields to, once at the top. If a line here conflicts with `CLAUDE.md`, stop and ask Peter which one is right.
 
 ## Product
 
@@ -23,3 +23,18 @@ Loaded at the start of every session by `CLAUDE.md`. Each line ends with where i
 - **A security check never touches the live service.** No probing, fake sign-ups or forged logins. Read the code, or run it locally. [Security reviewer's rules]
 - **Check what users send on the server.** A check in the browser only helps the user; it protects nothing. [Security reviewer's rules]
 - **What may be stored about people** is settled in `CLAUDE.md`, under Privacy. Read it before touching analytics, links or the Worker's database.
+
+## Working habits
+
+From Peter's coding notes (June 2026). Claude inferred those from his code, so these lines are **not his own words**, and he can strike any of them. They are fitted to this app. If one clashes with a line above or with `CLAUDE.md`, that one wins. The same goes for the full notes, which load only on his own computers.
+
+- **Explain trade-offs in plain words**, and only when a decision turns on them.
+- **Readable outdoors comes first.** If text or a marker is hard to read in daylight, fix that before adding a feature.
+- **An error says what went wrong and what to do next.** Show the problem and let people carry on.
+- **Test the logic hard, not the look.** Routing and other rules get thorough unit tests, kept apart from page code. Check the screen by using the app.
+- **Reproduce it, then measure it.** When something feels wrong, show the fault happening before explaining or fixing it.
+- **After a rename, search for the old name until nothing is left,** then do the real action in the running app. Lint catches a missing name, but not a wrong field.
+- **Text from people or the network never goes in as raw HTML.** Use `textContent` or `escapeText`.
+- **One topic per commit.** The message says why, and what was traded away.
+- **Never skip a failing check** (`--no-verify` and the like). Fix what it found.
+- **Australian English** in everything people read and in names the code uses for real things.
